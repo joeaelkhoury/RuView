@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""
+md_graph_chunker.py — hierarchical (parent → child → grandchild …) Markdown chunking
+driven by the heading tree and solved with graph algorithms.
+
+MACRO VIEW
+----------
+1. PARSE    Markdown → rooted tree. Node = one heading section (# … ######),
+            weight = size of its own text (heading line + body, before its first sub-heading).
+            Code fences are respected (a "# comment" inside ``` is not a heading).
+
+2. ATOMIZE  Any section whose own text is larger than the parent budget is split on
+            structure (paragraphs → lines → sentences → words → hard cut) and the extra
+            pieces become *synthetic children* of that section ("children of the children").
+
+3. PARENTS  Tree partitioning: cut the tree into the MINIMUM number of connected
+            sub-trees, each ≤ parent budget  (Kundu & Misra 1977, bottom-up greedy:
+            when a node's subtree is too heavy, cut its heaviest child sub-trees first —
+            provably optimal for the number of components).
+            Then consecutive cut siblings that fit together are packed into one parent
+            (greedy contiguous bin packing, optimal for contiguous segments).
+            --mode contiguous keeps the longest prefix of children instead, so every parent
+            is one slice of the document; --mode auto (default) runs both, keeps the fewer.
+            Optional --target-parents: binary search on the budget to get the smallest,
+            most balanced parents that still give ≤ N parents.
+
+4. CHILDREN Inside each parent: shortest path in a DAG.
+            Vertices = cut positions between atomic units (paragraphs …);
+            edge i→j exists iff units[i:j] fit in the child budget;
+            edge cost = underfill² penalty + penalty if j cuts *inside* a section.
+            Solved per number of edges k (layered DP) so you control the fan-out:
+            k ∈ [kmin, kmax], optional target k. Recurses for grandchildren, etc.
+
+5. OVERLAP  0 by default: every cut is on a structural boundary, so children concatenate
+            back to their parent exactly. Optional sentence-snapped overlap (budget reserved).
+
+6. VERIFY   Every chunk ≤ its budget, parents losslessly rebuild the document, children
+            losslessly rebuild their parent; stats include the theoretical lower bound
+            ceil(total / budget) on the number of parents.
+
+Usage
+-----
+  python md_graph_chunker.py doc.md --levels 4000,1000 --fanout 2-8
+  python md_graph_chunker.py doc.md --levels 4000,1000,300 --fanout "2-6;2-4" --unit tokens
+  python md_graph_chunker.py doc.md --levels 4000,1000 --target-parents 5 --target-children 4 --tree
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+
+Measure = Callable[[str], int]
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 0. Measuring (characters or tokens)
+# ════════════════════════════════════════════════════════════════════════════
+def make_measure(unit: str) -> Measure:
+    if unit == "chars":
+        return len
+    try:
+        import tiktoken  # type: ignore
+
+        enc = tiktoken.get_encoding("cl100k_base")
+        return lambda s: len(enc.encode(s, disallowed_special=()))
+    except ImportError:
+        print("[warn] tiktoken not installed → tokens ≈ chars/4", file=sys.stderr)
+        return lambda s: math.ceil(len(s) / 4)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 1. Parsing Markdown into a heading tree
+# ════════════════════════════════════════════════════════════════════════════
+HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+
+
+@dataclass(eq=False)
+class Section:
+    level: int                      # 0 = virtual root (document preamble)
+    title: str
+    text: str = ""                  # verbatim own text (heading line + body) → lossless
+    children: list["Section"] = field(default_factory=list)
+    parent: Optional["Section"] = None
+    synthetic: bool = False
+    order: int = 0                  # preorder index = document order
+
+    @property
+    def path(self) -> tuple[str, ...]:
+        out, n = [], self
+        while n is not None and n.level > 0:
+            out.append(n.title)
+            n = n.parent
+        return tuple(reversed(out))
+
+
+def _fence_update(fence: Optional[str], line: str) -> tuple[Optional[str], bool]:
+    """Returns (new_fence_state, line_is_inside_or_on_fence)."""
+    m = FENCE_RE.match(line.rstrip("\n"))
+    if fence:
+        if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+            return None, True
+        return fence, True
+    if m:
+        return m.group(1), True
+    return None, False
+
+
+def parse_markdown(md: str) -> Section:
+    root = Section(level=0, title="")
+    stack = [root]
+    fence = None
+    for line in md.splitlines(keepends=True):
+        fence, in_code = _fence_update(fence, line)
+        m = None if in_code else HEADING_RE.match(line.rstrip("\n"))
+        if m:
+            level = len(m.group(1))
+            while stack[-1].level >= level:
+                stack.pop()
+            node = Section(level=level, title=m.group(2).strip(), parent=stack[-1])
+            stack[-1].children.append(node)
+            stack.append(node)
+        stack[-1].text += line
+    return root
+
+
+def preorder(root: Section) -> list[Section]:
+    out, st = [], [root]
+    while st:
+        n = st.pop()
+        out.append(n)
+        st.extend(reversed(n.children))
+    return out
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 2. Atomic units & structural splitting
+# ════════════════════════════════════════════════════════════════════════════
+@dataclass
+class Unit:
+    text: str
+    size: int
+    starts_section: bool            # a cut *before* this unit is a clean structural cut
+    path: tuple[str, ...]
+    order: int                      # order of the section it comes from
+    core: int = -1                  # size without trailing whitespace
+
+    def __post_init__(self):
+        if self.core < 0:
+            self.core = self.size
+
+
+def split_blocks(text: str) -> list[str]:
+    """Paragraph blocks (blank-line separated), code fences kept whole. ''.join(out) == text."""
+    blocks, cur, fence = [], [], None
+    for line in text.splitlines(keepends=True):
+        was_fence = fence
+        fence, in_code = _fence_update(fence, line)
+        if in_code or was_fence:
+            if not was_fence and cur and cur[-1].strip() == "":
+                blocks.append("".join(cur))
+                cur = []
+            cur.append(line)
+            continue
+        if line.strip() and cur and cur[-1].strip() == "":
+            blocks.append("".join(cur))
+            cur = []
+        cur.append(line)
+    if cur:
+        blocks.append("".join(cur))
+    return blocks
+
+
+_SPLITTERS = [re.compile(r"\n"), re.compile(r"[.!?;:](?=\s)\s*"), re.compile(r"\s+")]
+
+
+def _cut_after(text: str, rx: re.Pattern) -> list[str]:
+    parts, prev = [], 0
+    for m in rx.finditer(text):
+        if m.end() > prev and m.end() < len(text):
+            parts.append(text[prev:m.end()])
+            prev = m.end()
+    parts.append(text[prev:])
+    return [p for p in parts if p]
+
+
+def _hard_cut(text: str, cap: int, measure: Measure) -> list[str]:
+    out = []
+    while text:
+        lo, hi = 1, len(text)
+        while lo < hi:                          # largest prefix that fits
+            mid = (lo + hi + 1) // 2
+            if measure(text[:mid]) <= cap:
+                lo = mid
+            else:
+                hi = mid - 1
+        out.append(text[:lo])
+        text = text[lo:]
+    return out
+
+
+def fits(text: str, cap: int, measure: Measure) -> bool:
+    """Budget convention: trailing whitespace is free (never creates a chunk of its own)."""
+    return measure(text.rstrip()) <= cap
+
+
+def pack_contiguous(pieces: list[str], cap: int, measure: Measure) -> list[str]:
+    """Greedy contiguous packing — optimal for minimising the number of contiguous groups."""
+    out, cur = [], ""
+    for p in pieces:
+        if cur and not p.strip():
+            cur += p
+        elif cur and not fits(cur + p, cap, measure):
+            out.append(cur)
+            cur = p
+        else:
+            cur += p
+    if cur:
+        out.append(cur)
+    return out
+
+
+def split_to_fit(text: str, cap: int, measure: Measure, depth: int = 0) -> list[str]:
+    if fits(text, cap, measure):
+        return [text]
+    if depth >= len(_SPLITTERS):
+        return _hard_cut(text, cap, measure)
+    parts = _cut_after(text, _SPLITTERS[depth])
+    if len(parts) == 1:
+        return split_to_fit(text, cap, measure, depth + 1)
+    fine = [q for p in parts for q in split_to_fit(p, cap, measure, depth + 1)]
+    return pack_contiguous(fine, cap, measure)
+
+
+def section_units(sec: Section, cap: int, measure: Measure) -> list[Unit]:
+    blocks = split_blocks(sec.text)
+    # glue a heading-only first block to the next block (never leave a lonely title)
+    if len(blocks) > 1 and HEADING_RE.match(blocks[0].strip()) and "\n" not in blocks[0].strip():
+        blocks = [blocks[0] + blocks[1]] + blocks[2:]
+    units = []
+    for b in blocks:
+        for piece in split_to_fit(b, cap, measure):
+            if units and not piece.strip():          # whitespace never stands alone
+                u = units[-1]
+                units[-1] = Unit(u.text + piece, measure(u.text + piece), u.starts_section,
+                                 u.path, u.order, u.core)
+                continue
+            units.append(Unit(piece, measure(piece), not units, sec.path, sec.order,
+                              measure(piece.rstrip())))
+    return glue_headings(units, cap, measure)
+
+
+def _is_heading_only(u: Unit) -> bool:
+    t = u.text.strip()
+    return "\n" not in t and bool(HEADING_RE.match(t))
+
+
+def glue_headings(units: list[Unit], cap: int, measure: Measure) -> list[Unit]:
+    """A heading never ends up alone: re-split the next unit so its first piece has room for it."""
+    out, i = [], 0
+    while i < len(units):
+        u = units[i]
+        nxt = units[i + 1] if i + 1 < len(units) else None
+        room = cap - u.size
+        if _is_heading_only(u) and nxt is not None and nxt.order == u.order and room > 0:
+            first, *rest = split_to_fit(nxt.text, room, measure)
+            rest = pack_contiguous(rest, cap, measure) if rest else []
+            t = u.text + first
+            out.append(Unit(t, measure(t), u.starts_section, u.path, u.order, measure(t.rstrip())))
+            out += [Unit(r, measure(r), False, nxt.path, nxt.order, measure(r.rstrip())) for r in rest]
+            i += 2
+        else:
+            out.append(u)
+            i += 1
+    return out
+
+
+def refit(units: list[Unit], cap: int, measure: Measure) -> list[Unit]:
+    out = []
+    for u in units:
+        if u.core <= cap:
+            out.append(u)
+            continue
+        for i, p in enumerate(split_to_fit(u.text, cap, measure)):
+            out.append(Unit(p, measure(p), u.starts_section and i == 0, u.path, u.order,
+                            measure(p.rstrip())))
+    return glue_headings(out, cap, measure)
+
+
+def explode_oversized(root: Section, cap: int, measure: Measure) -> int:
+    """Sections whose own text > cap get their overflow moved into synthetic children."""
+    created = 0
+    for sec in preorder(root):
+        if fits(sec.text, cap, measure):
+            continue
+        groups = pack_contiguous([u.text for u in section_units(sec, cap, measure)], cap, measure)
+        sec.text = groups[0]
+        extra = [
+            Section(level=sec.level + 1, title=f"{sec.title or 'preamble'} (part {k})",
+                    text=g, parent=sec, synthetic=True)
+            for k, g in enumerate(groups[1:], start=2)
+        ]
+        sec.children[0:0] = extra
+        created += len(extra)
+    for i, n in enumerate(preorder(root)):
+        n.order = i
+    return created
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 3. Parents: optimal tree partitioning (Kundu–Misra) + sibling packing
+# ════════════════════════════════════════════════════════════════════════════
+def kundu_misra(root: Section, cap: int, w: dict, contiguous: bool = False) -> tuple[set, dict]:
+    """optimal : cut heaviest child sub-trees first → provably minimum #components.
+    contiguous : keep the longest *prefix* of children that fits, cut the rest → every
+                 parent is one contiguous slice of the document (slightly more parents)."""
+    cut, resid, truncated = {root}, {}, {}
+
+    def visit(v: Section) -> int:
+        res = [(visit(c), c) for c in v.children]
+        truncated[v] = False
+        if contiguous:
+            total, overflow = w[v], False
+            for r, c in res:
+                if overflow or total + r > cap:
+                    overflow = True
+                    cut.add(c)
+                else:
+                    total += r
+                    if truncated[c]:      # c's slice ends early → nothing after it may join
+                        overflow = True
+            truncated[v] = overflow
+        else:
+            total = w[v] + sum(r for r, _ in res)
+            for r, c in sorted(res, key=lambda x: -x[0]):   # heaviest first
+                if total <= cap:
+                    break
+                cut.add(c)
+                total -= r
+        resid[v] = total
+        return total
+
+    sys.setrecursionlimit(max(1000, 10 * len(w)))
+    visit(root)
+    return cut, resid
+
+
+def component(c: Section, cut: set) -> list[Section]:
+    out, st = [], [c]
+    while st:
+        n = st.pop()
+        out.append(n)
+        st.extend(ch for ch in reversed(n.children) if ch not in cut)
+    return out
+
+
+def build_parents(root: Section, cap: int, measure: Measure, contiguous: bool = False) -> list[list[Section]]:
+    nodes = preorder(root)
+    w = {n: measure(n.text) for n in nodes}
+    cut, resid = kundu_misra(root, cap, w, contiguous)
+
+    # pack runs of *adjacent* cut siblings (text between them is not owned by the parent)
+    groups: list[list[Section]] = [[root]]
+    for v in nodes:
+        run: list[Section] = []
+        for ch in v.children + [None]:
+            if ch is not None and ch in cut:
+                run.append(ch)
+                continue
+            cur, size = [], 0
+            for c in run:
+                if cur and size + resid[c] > cap:
+                    groups.append(cur)
+                    cur, size = [], 0
+                cur.append(c)
+                size += resid[c]
+            if cur:
+                groups.append(cur)
+            run = []
+
+    parents = []
+    for g in groups:
+        members = sorted((n for c in g for n in component(c, cut)), key=lambda n: n.order)
+        if "".join(n.text for n in members).strip():
+            parents.append(members)
+    parents.sort(key=lambda m: m[0].order)
+
+    # final pass: merge neighbouring parents that are adjacent slices of the document
+    def is_slice(m):
+        return m[-1].order - m[0].order == len(m) - 1
+
+    merged: list[list[Section]] = []
+    for m in parents:
+        if (merged and is_slice(merged[-1]) and is_slice(m)
+                and m[0].order == merged[-1][-1].order + 1
+                and fits("".join(n.text for n in merged[-1] + m), cap, measure)):
+            merged[-1] = merged[-1] + m
+        else:
+            merged.append(m)
+    return merged
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 4. Children: k-constrained shortest path in the cut-position DAG
+# ════════════════════════════════════════════════════════════════════════════
+@dataclass
+class SegParams:
+    kmin: int = 1
+    kmax: int = 10**9
+    target: Optional[int] = None
+    w_count: float = 1.0      # each extra child costs this much
+    w_fill: float = 0.5       # (1 - fill)² per child → balanced, well-filled children
+    w_cut: float = 0.3        # cutting in the middle of a section
+    w_target: float = 1.0     # |k - target|
+
+
+def segment(units: list[Unit], cap: int, p: SegParams) -> tuple[list[list[Unit]], bool]:
+    """Returns (segments, fanout_constraint_respected)."""
+    n = len(units)
+    if n == 0:
+        return [], True
+    pre = [0]
+    for u in units:
+        pre.append(pre[-1] + u.size)
+    INF = float("inf")
+
+    def cut_pen(j: int) -> float:
+        return 0.0 if j == n or units[j].starts_section else p.w_cut
+
+    prev = [INF] * (n + 1)
+    prev[0] = 0.0
+    backs: list[list[int]] = []
+    best = None           # (score, k) respecting [kmin, kmax]
+    fallback = None       # best over any k (if constraints infeasible)
+    for k in range(1, n + 1):
+        cur, bk = [INF] * (n + 1), [-1] * (n + 1)
+        for j in range(1, n + 1):
+            i = j - 1
+            last = units[j - 1].core                 # trailing whitespace of a chunk is free
+            while i >= 0 and pre[j - 1] - pre[i] + last <= cap:
+                if prev[i] < INF:
+                    s = pre[j - 1] - pre[i] + last
+                    c = prev[i] + p.w_fill * ((cap - s) / cap) ** 2 + cut_pen(j)
+                    if c < cur[j]:
+                        cur[j], bk[j] = c, i
+                i -= 1
+        backs.append(bk)
+        if cur[n] < INF:
+            score = cur[n] + p.w_count * k + (p.w_target * abs(k - p.target) if p.target else 0)
+            if p.kmin <= k <= p.kmax and (best is None or score < best[0]):
+                best = (score, k)
+            if fallback is None or (k < p.kmin and k > fallback[1]) or (k > p.kmax and fallback[1] > p.kmax and k < fallback[1]):
+                fallback = (score, k)
+        prev = cur
+        if k >= p.kmax and (best is not None or fallback is not None):
+            break
+    ok = best is not None
+    _, k = best if ok else fallback
+    segs, j = [], n
+    for layer in range(k - 1, -1, -1):
+        i = backs[layer][j]
+        segs.append(units[i:j])
+        j = i
+    return list(reversed(segs)), ok
+
+
+def overlap_prefix(prev_text: str, budget: int, measure: Measure) -> str:
+    if budget <= 0:
+        return ""
+    sents = _cut_after(prev_text, _SPLITTERS[1])
+    out = ""
+    for s in reversed(sents):
+        if measure(s + out) > budget:
+            break
+        out = s + out
+    return out
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 5. Orchestration
+# ════════════════════════════════════════════════════════════════════════════
+def _common_path(paths: list[tuple]) -> list[str]:
+    if not paths:
+        return []
+    out = []
+    for parts in zip(*paths):
+        if all(x == parts[0] for x in parts):
+            out.append(parts[0])
+        else:
+            break
+    return out
+
+
+def _parents_for_cap(md: str, cap: int, measure: Measure, mode: str = "auto"):
+    """mode: 'tree' (Kundu–Misra), 'contiguous', or 'auto' = fewest parents, ties → contiguous."""
+    best = None
+    for m in (["contiguous", "tree"] if mode == "auto" else [mode]):
+        root = parse_markdown(md)
+        synthetic = explode_oversized(root, cap, measure)
+        parents = build_parents(root, cap, measure, contiguous=(m == "contiguous"))
+        if best is None or len(parents) < len(best[1]):
+            best = (root, parents, synthetic, m)
+    return best
+
+
+def chunk_markdown(
+    md: str,
+    levels: list[int],
+    unit: str = "chars",
+    fanout: Optional[list[tuple[int, int]]] = None,
+    target_children: Optional[int] = None,
+    target_parents: Optional[int] = None,
+    overlap: int = 0,
+    seg_weights: Optional[dict] = None,
+    mode: str = "auto",
+) -> dict:
+    measure = make_measure(unit)
+    fanout = fanout or [(1, 10**9)]
+    margin = 0 if unit == "chars" else 0.02          # token sums are not exactly additive
+    caps = [max(1, int(c * (1 - margin))) for c in levels]
+
+    # ── level 1: parents ────────────────────────────────────────────────────
+    cap1 = caps[0]
+    root, parents, sy
