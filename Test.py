@@ -526,4 +526,156 @@ def chunk_markdown(
 
     # ── level 1: parents ────────────────────────────────────────────────────
     cap1 = caps[0]
-    root, parents, sy
+    root, parents, synthetic, mode_used = _parents_for_cap(md, cap1, measure, mode)
+    if target_parents and len(parents) <= target_parents:
+        lo, hi = 1, cap1                              # smallest cap still giving ≤ N parents
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if len(_parents_for_cap(md, mid, measure, mode)[1]) <= target_parents:
+                hi = mid
+            else:
+                lo = mid + 1
+        cap1 = lo
+        root, parents, synthetic, mode_used = _parents_for_cap(md, cap1, measure, mode)
+
+    chunks: list[dict] = []
+    warnings: list[str] = []
+    if target_parents and len(parents) > target_parents:
+        warnings.append(f"target_parents={target_parents} infeasible at cap {levels[0]}: "
+                        f"minimum is {len(parents)} → raise the parent budget")
+
+    def emit(cid, level, parent_id, units, cap, prefix=""):
+        body = "".join(u.text for u in units)
+        rec = {
+            "id": cid, "level": level, "parent_id": parent_id,
+            "heading_path": _common_path([u.path for u in units]) or list(units[0].path),
+            "sections": sorted({" > ".join(u.path) or "(preamble)" for u in units}),
+            "size": measure((prefix + body).rstrip()), "cap": cap,
+            "overlap_prefix": prefix, "text": prefix + body, "children": [],
+        }
+        chunks.append(rec)
+        return rec, body
+
+    def recurse(rec, body_units, depth):
+        if depth >= len(caps):
+            return
+        cap = caps[depth]
+        kmin, kmax = fanout[min(depth - 1, len(fanout) - 1)]
+        params = SegParams(kmin=kmin, kmax=kmax, target=target_children, **(seg_weights or {}))
+        units = refit(body_units, max(1, cap - overlap), measure)
+        segs, ok = segment(units, max(1, cap - overlap), params)
+        if not ok:
+            warnings.append(f"{rec['id']}: fan-out {kmin}-{kmax} infeasible at cap {cap} → {len(segs)} children")
+        prev_body = ""
+        for i, seg in enumerate(segs, start=1):
+            pre = overlap_prefix(prev_body, overlap, measure) if i > 1 else ""
+            child, prev_body = emit(f"{rec['id']}.{i}", depth + 1, rec["id"], seg, cap, pre)
+            rec["children"].append(child["id"])
+            recurse(child, seg, depth + 1)
+
+    for pi, members in enumerate(parents, start=1):
+        units = [u for s in members for u in section_units(s, cap1, measure)]
+        rec, _ = emit(f"p{pi}", 1, None, units, levels[0])
+        rec["section_roots"] = [" > ".join(s.path) or "(preamble)" for s in members
+                                if s.parent is None or s.parent not in members]
+        recurse(rec, units, 1)
+
+    # ── verification ────────────────────────────────────────────────────────
+    by_id = {c["id"]: c for c in chunks}
+    lvl1 = [c for c in chunks if c["level"] == 1]
+    nodes_sorted = sorted((n for m in parents for n in m), key=lambda n: n.order)
+    lossless_doc = "".join(n.text for n in nodes_sorted) == md
+    lossless_children = all(
+        "".join(by_id[k]["text"][len(by_id[k]["overlap_prefix"]):] for k in c["children"]) == c["text"]
+        for c in chunks if c["children"] and not c["overlap_prefix"]
+    )
+    over = [c["id"] for c in chunks if c["size"] > c["cap"]]
+
+    total = measure(md)
+    stats = {"total_size": total, "unit": unit, "synthetic_sections_created": synthetic,
+             "parent_cap_used": cap1, "partition_mode_used": mode_used, "lossless_document": lossless_doc,
+             "lossless_children": lossless_children, "over_budget_chunks": over, "levels": {}}
+    for L in range(1, len(levels) + 1):
+        cs = [c for c in chunks if c["level"] == L]
+        if not cs:
+            continue
+        sizes = [c["size"] for c in cs]
+        fan = [len(c["children"]) for c in chunks if c["level"] == L - 1] if L > 1 else []
+        st = {"count": len(cs), "cap": levels[L - 1], "min": min(sizes), "max": max(sizes),
+              "mean": round(sum(sizes) / len(sizes), 1),
+              "mean_fill": round(sum(sizes) / len(sizes) / levels[L - 1], 3)}
+        if L == 1:
+            st["lower_bound_count"] = math.ceil(total / levels[0])
+        else:
+            st["fanout_min_max"] = [min(fan), max(fan)] if fan else None
+            dup = sum(measure(c["overlap_prefix"]) for c in cs)   # duplicated content
+            st["overlap_ratio"] = round(dup / sum(sizes), 4) if sum(sizes) else 0
+        stats["levels"][L] = st
+    stats["warnings"] = warnings
+    return {"config": {"levels": levels, "unit": unit, "fanout": fanout,
+                       "target_children": target_children, "target_parents": target_parents,
+                       "overlap": overlap, "mode": mode},
+            "stats": stats, "chunks": chunks}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# CLI
+# ════════════════════════════════════════════════════════════════════════════
+def print_tree(result: dict) -> None:
+    by_id = {c["id"]: c for c in result["chunks"]}
+
+    def show(cid, indent):
+        c = by_id[cid]
+        path = " > ".join(c["heading_path"]) or "(preamble)"
+        bar = "█" * max(1, round(10 * c["size"] / c["cap"]))
+        print(f"{'  ' * indent}{c['id']:<10} {c['size']:>6}/{c['cap']:<6} {bar:<10} {path}")
+        for k in c["children"]:
+            show(k, indent + 1)
+
+    for c in result["chunks"]:
+        if c["level"] == 1:
+            show(c["id"], 0)
+
+
+def _parse_fanout(s: str) -> list[tuple[int, int]]:
+    out = []
+    for part in s.split(";"):
+        a, _, b = part.strip().partition("-")
+        out.append((int(a), int(b) if b else int(a)))
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("markdown")
+    ap.add_argument("--levels", default="4000,1000", help="budget per level, e.g. 4000,1000,300")
+    ap.add_argument("--unit", choices=["chars", "tokens"], default="chars")
+    ap.add_argument("--fanout", default="1-1000000", help="children per chunk 'min-max', per level with ';'")
+    ap.add_argument("--target-children", type=int)
+    ap.add_argument("--target-parents", type=int)
+    ap.add_argument("--overlap", type=int, default=0, help="sentence-snapped overlap budget (default 0)")
+    ap.add_argument("--w-cut", type=float, default=0.3, help="penalty for cutting inside a section")
+    ap.add_argument("--w-fill", type=float, default=0.5, help="penalty weight for under-filled children")
+    ap.add_argument("--mode", choices=["auto", "tree", "contiguous"], default="auto",
+                    help="tree = Kundu–Misra min connected sub-trees; contiguous = each parent is one "
+                         "slice of the doc; auto = whichever gives fewer parents (ties → contiguous)")
+    ap.add_argument("-o", "--out", help="write JSON here")
+    ap.add_argument("--tree", action="store_true", help="print the chunk tree")
+    a = ap.parse_args()
+
+    md = open(a.markdown, encoding="utf-8").read()
+    res = chunk_markdown(
+        md, [int(x) for x in a.levels.split(",")], a.unit, _parse_fanout(a.fanout),
+        a.target_children, a.target_parents, a.overlap, {"w_cut": a.w_cut, "w_fill": a.w_fill}, a.mode,
+    )
+    if a.tree:
+        print_tree(res)
+        print()
+    print(json.dumps(res["stats"], indent=2, ensure_ascii=False))
+    if a.out:
+        with open(a.out, "w", encoding="utf-8") as f:
+            json.dump(res, f, indent=2, ensure_ascii=False)
+
+
+if __name__ == "__main__":
+    main()
