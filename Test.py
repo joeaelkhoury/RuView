@@ -455,12 +455,14 @@ class SegParams:
     w_fill: float = 0.5       # (1 - fill)² per child → balanced, well-filled children
     w_cut: float = 0.3        # cutting in the middle of a section
     w_target: float = 1.0     # |k - target|
+    w_ctx: float = 0.2        # per ancestor heading dropped from a chunk's repeated headings
 
 
 def segment(units: list[Unit], cap: int, p: SegParams,
-            startcost: Optional[list[int]] = None) -> tuple[list[list[Unit]], bool]:
+            ctxfn: Optional[Callable[[int, int], tuple[int, int]]] = None) -> tuple[list[list[Unit]], bool]:
     """Returns (segments, fanout_constraint_respected).
-    startcost[i] = size of the headings that must be repeated if a chunk starts at unit i."""
+    ctxfn(i, body_size) → (size of the headings repeated if a chunk starts at unit i,
+                           number of ancestor headings that had to be dropped to fit)."""
     n = len(units)
     if n == 0:
         return [], True
@@ -468,7 +470,7 @@ def segment(units: list[Unit], cap: int, p: SegParams,
     for u in units:
         pre.append(pre[-1] + u.size)
     INF = float("inf")
-    sc = startcost or [0] * n
+    ctxfn = ctxfn or (lambda i, b: (0, 0))
 
     def cut_pen(j: int) -> float:
         return 0.0 if j == n or units[j].starts_section else p.w_cut
@@ -484,9 +486,11 @@ def segment(units: list[Unit], cap: int, p: SegParams,
             i = j - 1
             last = units[j - 1].core                 # trailing whitespace of a chunk is free
             while i >= 0 and pre[j - 1] - pre[i] + last <= cap:
-                s = pre[j - 1] - pre[i] + last + sc[i]
+                b = pre[j - 1] - pre[i] + last
+                hsize, dropped = ctxfn(i, b)
+                s = b + hsize
                 if prev[i] < INF and s <= cap:
-                    c = prev[i] + p.w_fill * ((cap - s) / cap) ** 2 + cut_pen(j)
+                    c = prev[i] + p.w_fill * ((cap - s) / cap) ** 2 + cut_pen(j) + p.w_ctx * dropped
                     if c < cur[j]:
                         cur[j], bk[j] = c, i
                 i -= 1
@@ -592,11 +596,28 @@ def chunk_markdown(
 
     secmap = {n.order: n for n in preorder(root)}
 
-    def ctx_for(u: Unit) -> str:
-        """Ancestor headings a chunk starting with unit u must repeat to stay self-explanatory."""
+    def ctx_chain(u: Unit) -> list[str]:
+        """Ancestor heading lines (top → nearest) a chunk starting with unit u should repeat."""
         if not heading_context:
-            return ""
-        return heading_prefix(secmap[u.order], include_self=not u.starts_section)
+            return []
+        sec = secmap[u.order]
+        n = sec if not u.starts_section else sec.parent
+        out = []
+        while n is not None:
+            h = heading_line(n)
+            if h:
+                out.append(h)
+            n = n.parent
+        return out[::-1]
+
+    def fit_ctx(u: Unit, body_size: int, room: int) -> tuple[str, int]:
+        """Full sentences win over context: drop the TOP headings first, keep the nearest."""
+        chain = ctx_chain(u)
+        for k in range(len(chain) + 1):
+            cand = "".join(chain[k:])
+            if body_size + measure(cand) <= room:
+                return cand, k
+        return "", len(chain)
 
     def emit(cid, level, parent_id, units, cap, prefix="", ctx=""):
         body = "".join(u.text for u in units)
@@ -616,18 +637,25 @@ def chunk_markdown(
         cap = caps[depth]
         kmin, kmax = fanout[min(depth - 1, len(fanout) - 1)]
         params = SegParams(kmin=kmin, kmax=kmax, target=target_children, **(seg_weights or {}))
-        maxctx = max((measure(heading_prefix(secmap[u.order], True)) for u in body_units), default=0) \
-            if heading_context else 0
         room = max(1, cap - overlap)
-        units = refit(body_units, max(1, room - maxctx), measure)   # any unit fits even after its headings
-        startcost = [measure(ctx_for(u)) for u in units]            # exact cost of each possible start
-        segs, ok = segment(units, room, params, startcost)
+        units = refit(body_units, room, measure)       # split text exactly as without headings
+        cache: dict = {}
+
+        def ctxfn(i, b):
+            if (i, b) not in cache:
+                t, k = fit_ctx(units[i], b, room)
+                cache[(i, b)] = (measure(t), k)
+            return cache[(i, b)]
+
+        segs, ok = segment(units, room, params, ctxfn)
         if not ok:
             warnings.append(f"{rec['id']}: fan-out {kmin}-{kmax} infeasible at cap {cap} → {len(segs)} children")
         prev_body = ""
         for i, seg in enumerate(segs, start=1):
             pre = overlap_prefix(prev_body, overlap, measure) if i > 1 else ""
-            child, prev_body = emit(f"{rec['id']}.{i}", depth + 1, rec["id"], seg, cap, pre, ctx_for(seg[0]))
+            bsize = measure("".join(u.text for u in seg).rstrip())
+            child, prev_body = emit(f"{rec['id']}.{i}", depth + 1, rec["id"], seg, cap, pre,
+                                    fit_ctx(seg[0], bsize, room)[0])
             rec["children"].append(child["id"])
             recurse(child, seg, depth + 1)
 
