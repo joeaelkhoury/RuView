@@ -31,10 +31,16 @@ MACRO VIEW
             Solved per number of edges k (layered DP) so you control the fan-out:
             k ∈ [kmin, kmax], optional target k. Recurses for grandchildren, etc.
 
-5. OVERLAP  0 by default: every cut is on a structural boundary, so children concatenate
+5. CONTEXT  (default on) a parent never mixes sections that have different parent headings
+            (--no-respect-sections to allow it), and every chunk that does not start at the top
+            repeats its ancestor headings first, e.g. "# Bank cards\n\n## Limits\n\n…"
+            (--no-heading-context to turn off). Those heading lines count in the budget and are
+            stored apart in "context_prefix", so the lossless checks still hold on the body.
+
+6. OVERLAP  0 by default: every cut is on a structural boundary, so children concatenate
             back to their parent exactly. Optional sentence-snapped overlap (budget reserved).
 
-6. VERIFY   Every chunk ≤ its budget, parents losslessly rebuild the document, children
+7. VERIFY   Every chunk ≤ its budget, parents losslessly rebuild the document, children
             losslessly rebuild their parent; stats include the theoretical lower bound
             ceil(total / budget) on the number of parents.
 
@@ -127,6 +133,21 @@ def parse_markdown(md: str) -> Section:
             stack.append(node)
         stack[-1].text += line
     return root
+
+
+def heading_line(sec: Section) -> str:
+    if sec.level == 0 or sec.synthetic or not sec.text.strip():
+        return ""
+    return sec.text.splitlines()[0].rstrip() + "\n\n"
+
+
+def heading_prefix(sec: Optional[Section], include_self: bool) -> str:
+    """Heading lines of the ancestors (top → down), e.g. '# Bank cards\n\n## Limits\n\n'."""
+    chain, n = [], (sec if include_self else (sec.parent if sec else None))
+    while n is not None:
+        chain.append(heading_line(n))
+        n = n.parent
+    return "".join(reversed(chain))
 
 
 def preorder(root: Section) -> list[Section]:
@@ -292,13 +313,14 @@ def refit(units: list[Unit], cap: int, measure: Measure) -> list[Unit]:
     return glue_headings(out, cap, measure)
 
 
-def explode_oversized(root: Section, cap: int, measure: Measure) -> int:
+def explode_oversized(root: Section, cap: int, measure: Measure, ctx: bool = False) -> int:
     """Sections whose own text > cap get their overflow moved into synthetic children."""
     created = 0
     for sec in preorder(root):
-        if fits(sec.text, cap, measure):
+        cap_s = max(1, cap - (measure(heading_prefix(sec, True)) if ctx else 0))
+        if fits(sec.text, cap_s, measure):
             continue
-        groups = pack_contiguous([u.text for u in section_units(sec, cap, measure)], cap, measure)
+        groups = pack_contiguous([u.text for u in section_units(sec, cap_s, measure)], cap_s, measure)
         sec.text = groups[0]
         extra = [
             Section(level=sec.level + 1, title=f"{sec.title or 'preamble'} (part {k})",
@@ -315,7 +337,8 @@ def explode_oversized(root: Section, cap: int, measure: Measure) -> int:
 # ════════════════════════════════════════════════════════════════════════════
 # 3. Parents: optimal tree partitioning (Kundu–Misra) + sibling packing
 # ════════════════════════════════════════════════════════════════════════════
-def kundu_misra(root: Section, cap: int, w: dict, contiguous: bool = False) -> tuple[set, dict]:
+def kundu_misra(root: Section, cap: int, w: dict, contiguous: bool = False,
+                capf: Optional[Callable[[Section], int]] = None) -> tuple[set, dict]:
     """optimal : cut heaviest child sub-trees first → provably minimum #components.
     contiguous : keep the longest *prefix* of children that fits, cut the rest → every
                  parent is one contiguous slice of the document (slightly more parents)."""
@@ -324,10 +347,11 @@ def kundu_misra(root: Section, cap: int, w: dict, contiguous: bool = False) -> t
     def visit(v: Section) -> int:
         res = [(visit(c), c) for c in v.children]
         truncated[v] = False
+        cv = capf(v) if capf else cap        # room left once the ancestor headings are repeated
         if contiguous:
             total, overflow = w[v], False
             for r, c in res:
-                if overflow or total + r > cap:
+                if overflow or total + r > cv:
                     overflow = True
                     cut.add(c)
                 else:
@@ -338,7 +362,7 @@ def kundu_misra(root: Section, cap: int, w: dict, contiguous: bool = False) -> t
         else:
             total = w[v] + sum(r for r, _ in res)
             for r, c in sorted(res, key=lambda x: -x[0]):   # heaviest first
-                if total <= cap:
+                if total <= cv:
                     break
                 cut.add(c)
                 total -= r
@@ -359,10 +383,18 @@ def component(c: Section, cut: set) -> list[Section]:
     return out
 
 
-def build_parents(root: Section, cap: int, measure: Measure, contiguous: bool = False) -> list[list[Section]]:
+def group_roots(m: list[Section]) -> list[Section]:
+    ms = set(m)
+    return [n for n in m if n.parent not in ms]
+
+
+def build_parents(root: Section, cap: int, measure: Measure, contiguous: bool = False,
+                  respect: bool = False, ctx: bool = False) -> list[list[Section]]:
     nodes = preorder(root)
     w = {n: measure(n.text) for n in nodes}
-    cut, resid = kundu_misra(root, cap, w, contiguous)
+    pre_excl = {n: (measure(heading_prefix(n, False)) if ctx else 0) for n in nodes}
+    pre_incl = {n: (measure(heading_prefix(n, True)) if ctx else 0) for n in nodes}
+    cut, resid = kundu_misra(root, cap, w, contiguous, capf=lambda v: max(1, cap - pre_excl[v]))
 
     # pack runs of *adjacent* cut siblings (text between them is not owned by the parent)
     groups: list[list[Section]] = [[root]]
@@ -373,8 +405,9 @@ def build_parents(root: Section, cap: int, measure: Measure, contiguous: bool = 
                 run.append(ch)
                 continue
             cur, size = [], 0
+            room = cap - pre_incl[v]                   # packed siblings repeat v's headings
             for c in run:
-                if cur and size + resid[c] > cap:
+                if cur and size + resid[c] > room:
                     groups.append(cur)
                     cur, size = [], 0
                 cur.append(c)
@@ -394,11 +427,16 @@ def build_parents(root: Section, cap: int, measure: Measure, contiguous: bool = 
     def is_slice(m):
         return m[-1].order - m[0].order == len(m) - 1
 
+    def same_parent(a, b):
+        return len({r.parent for r in group_roots(a) + group_roots(b)}) == 1
+
     merged: list[list[Section]] = []
     for m in parents:
         if (merged and is_slice(merged[-1]) and is_slice(m)
                 and m[0].order == merged[-1][-1].order + 1
-                and fits("".join(n.text for n in merged[-1] + m), cap, measure)):
+                and (not respect or same_parent(merged[-1], m))
+                and fits((heading_prefix(group_roots(merged[-1])[0], False) if ctx else "")
+                         + "".join(n.text for n in merged[-1] + m), cap, measure)):
             merged[-1] = merged[-1] + m
         else:
             merged.append(m)
@@ -419,8 +457,10 @@ class SegParams:
     w_target: float = 1.0     # |k - target|
 
 
-def segment(units: list[Unit], cap: int, p: SegParams) -> tuple[list[list[Unit]], bool]:
-    """Returns (segments, fanout_constraint_respected)."""
+def segment(units: list[Unit], cap: int, p: SegParams,
+            startcost: Optional[list[int]] = None) -> tuple[list[list[Unit]], bool]:
+    """Returns (segments, fanout_constraint_respected).
+    startcost[i] = size of the headings that must be repeated if a chunk starts at unit i."""
     n = len(units)
     if n == 0:
         return [], True
@@ -428,6 +468,7 @@ def segment(units: list[Unit], cap: int, p: SegParams) -> tuple[list[list[Unit]]
     for u in units:
         pre.append(pre[-1] + u.size)
     INF = float("inf")
+    sc = startcost or [0] * n
 
     def cut_pen(j: int) -> float:
         return 0.0 if j == n or units[j].starts_section else p.w_cut
@@ -443,8 +484,8 @@ def segment(units: list[Unit], cap: int, p: SegParams) -> tuple[list[list[Unit]]
             i = j - 1
             last = units[j - 1].core                 # trailing whitespace of a chunk is free
             while i >= 0 and pre[j - 1] - pre[i] + last <= cap:
-                if prev[i] < INF:
-                    s = pre[j - 1] - pre[i] + last
+                s = pre[j - 1] - pre[i] + last + sc[i]
+                if prev[i] < INF and s <= cap:
                     c = prev[i] + p.w_fill * ((cap - s) / cap) ** 2 + cut_pen(j)
                     if c < cur[j]:
                         cur[j], bk[j] = c, i
@@ -496,13 +537,16 @@ def _common_path(paths: list[tuple]) -> list[str]:
     return out
 
 
-def _parents_for_cap(md: str, cap: int, measure: Measure, mode: str = "auto"):
-    """mode: 'tree' (Kundu–Misra), 'contiguous', or 'auto' = fewest parents, ties → contiguous."""
+def _parents_for_cap(md: str, cap: int, measure: Measure, mode: str = "auto",
+                     respect: bool = True, ctx: bool = True):
+    """mode: 'tree' (Kundu–Misra), 'contiguous', or 'auto' = fewest parents, ties → contiguous.
+    respect=True forces 'contiguous': a parent never has a hole where a sub-section was cut out."""
     best = None
-    for m in (["contiguous", "tree"] if mode == "auto" else [mode]):
+    modes = ["contiguous"] if respect else (["contiguous", "tree"] if mode == "auto" else [mode])
+    for m in modes:
         root = parse_markdown(md)
-        synthetic = explode_oversized(root, cap, measure)
-        parents = build_parents(root, cap, measure, contiguous=(m == "contiguous"))
+        synthetic = explode_oversized(root, cap, measure, ctx)
+        parents = build_parents(root, cap, measure, contiguous=(m == "contiguous"), respect=respect, ctx=ctx)
         if best is None or len(parents) < len(best[1]):
             best = (root, parents, synthetic, m)
     return best
@@ -518,6 +562,8 @@ def chunk_markdown(
     overlap: int = 0,
     seg_weights: Optional[dict] = None,
     mode: str = "auto",
+    respect_sections: bool = True,
+    heading_context: bool = True,
 ) -> dict:
     measure = make_measure(unit)
     fanout = fanout or [(1, 10**9)]
@@ -526,17 +572,17 @@ def chunk_markdown(
 
     # ── level 1: parents ────────────────────────────────────────────────────
     cap1 = caps[0]
-    root, parents, synthetic, mode_used = _parents_for_cap(md, cap1, measure, mode)
+    root, parents, synthetic, mode_used = _parents_for_cap(md, cap1, measure, mode, respect_sections, heading_context)
     if target_parents and len(parents) <= target_parents:
         lo, hi = 1, cap1                              # smallest cap still giving ≤ N parents
         while lo < hi:
             mid = (lo + hi) // 2
-            if len(_parents_for_cap(md, mid, measure, mode)[1]) <= target_parents:
+            if len(_parents_for_cap(md, mid, measure, mode, respect_sections, heading_context)[1]) <= target_parents:
                 hi = mid
             else:
                 lo = mid + 1
         cap1 = lo
-        root, parents, synthetic, mode_used = _parents_for_cap(md, cap1, measure, mode)
+        root, parents, synthetic, mode_used = _parents_for_cap(md, cap1, measure, mode, respect_sections, heading_context)
 
     chunks: list[dict] = []
     warnings: list[str] = []
@@ -544,14 +590,22 @@ def chunk_markdown(
         warnings.append(f"target_parents={target_parents} infeasible at cap {levels[0]}: "
                         f"minimum is {len(parents)} → raise the parent budget")
 
-    def emit(cid, level, parent_id, units, cap, prefix=""):
+    secmap = {n.order: n for n in preorder(root)}
+
+    def ctx_for(u: Unit) -> str:
+        """Ancestor headings a chunk starting with unit u must repeat to stay self-explanatory."""
+        if not heading_context:
+            return ""
+        return heading_prefix(secmap[u.order], include_self=not u.starts_section)
+
+    def emit(cid, level, parent_id, units, cap, prefix="", ctx=""):
         body = "".join(u.text for u in units)
         rec = {
             "id": cid, "level": level, "parent_id": parent_id,
             "heading_path": _common_path([u.path for u in units]) or list(units[0].path),
             "sections": sorted({" > ".join(u.path) or "(preamble)" for u in units}),
-            "size": measure((prefix + body).rstrip()), "cap": cap,
-            "overlap_prefix": prefix, "text": prefix + body, "children": [],
+            "size": measure((ctx + prefix + body).rstrip()), "cap": cap,
+            "context_prefix": ctx, "overlap_prefix": prefix, "text": ctx + prefix + body, "children": [],
         }
         chunks.append(rec)
         return rec, body
@@ -562,20 +616,25 @@ def chunk_markdown(
         cap = caps[depth]
         kmin, kmax = fanout[min(depth - 1, len(fanout) - 1)]
         params = SegParams(kmin=kmin, kmax=kmax, target=target_children, **(seg_weights or {}))
-        units = refit(body_units, max(1, cap - overlap), measure)
-        segs, ok = segment(units, max(1, cap - overlap), params)
+        maxctx = max((measure(heading_prefix(secmap[u.order], True)) for u in body_units), default=0) \
+            if heading_context else 0
+        room = max(1, cap - overlap)
+        units = refit(body_units, max(1, room - maxctx), measure)   # any unit fits even after its headings
+        startcost = [measure(ctx_for(u)) for u in units]            # exact cost of each possible start
+        segs, ok = segment(units, room, params, startcost)
         if not ok:
             warnings.append(f"{rec['id']}: fan-out {kmin}-{kmax} infeasible at cap {cap} → {len(segs)} children")
         prev_body = ""
         for i, seg in enumerate(segs, start=1):
             pre = overlap_prefix(prev_body, overlap, measure) if i > 1 else ""
-            child, prev_body = emit(f"{rec['id']}.{i}", depth + 1, rec["id"], seg, cap, pre)
+            child, prev_body = emit(f"{rec['id']}.{i}", depth + 1, rec["id"], seg, cap, pre, ctx_for(seg[0]))
             rec["children"].append(child["id"])
             recurse(child, seg, depth + 1)
 
     for pi, members in enumerate(parents, start=1):
         units = [u for s in members for u in section_units(s, cap1, measure)]
-        rec, _ = emit(f"p{pi}", 1, None, units, levels[0])
+        rec, _ = emit(f"p{pi}", 1, None, units, levels[0], "",
+                      heading_prefix(group_roots(members)[0], False) if heading_context else "")
         rec["section_roots"] = [" > ".join(s.path) or "(preamble)" for s in members
                                 if s.parent is None or s.parent not in members]
         recurse(rec, units, 1)
@@ -585,9 +644,11 @@ def chunk_markdown(
     lvl1 = [c for c in chunks if c["level"] == 1]
     nodes_sorted = sorted((n for m in parents for n in m), key=lambda n: n.order)
     lossless_doc = "".join(n.text for n in nodes_sorted) == md
+    def body(c):
+        return c["text"][len(c["context_prefix"]) + len(c["overlap_prefix"]):]
+
     lossless_children = all(
-        "".join(by_id[k]["text"][len(by_id[k]["overlap_prefix"]):] for k in c["children"]) == c["text"]
-        for c in chunks if c["children"] and not c["overlap_prefix"]
+        "".join(body(by_id[k]) for k in c["children"]) == body(c) for c in chunks if c["children"]
     )
     over = [c["id"] for c in chunks if c["size"] > c["cap"]]
 
@@ -610,11 +671,14 @@ def chunk_markdown(
             st["fanout_min_max"] = [min(fan), max(fan)] if fan else None
             dup = sum(measure(c["overlap_prefix"]) for c in cs)   # duplicated content
             st["overlap_ratio"] = round(dup / sum(sizes), 4) if sum(sizes) else 0
+        hdr = sum(measure(c["context_prefix"]) for c in cs)       # repeated heading lines
+        st["repeated_heading_ratio"] = round(hdr / sum(sizes), 4) if sum(sizes) else 0
         stats["levels"][L] = st
     stats["warnings"] = warnings
     return {"config": {"levels": levels, "unit": unit, "fanout": fanout,
                        "target_children": target_children, "target_parents": target_parents,
-                       "overlap": overlap, "mode": mode},
+                       "overlap": overlap, "mode": mode,
+                       "respect_sections": respect_sections, "heading_context": heading_context},
             "stats": stats, "chunks": chunks}
 
 
@@ -659,6 +723,10 @@ def main() -> None:
     ap.add_argument("--mode", choices=["auto", "tree", "contiguous"], default="auto",
                     help="tree = Kundu–Misra min connected sub-trees; contiguous = each parent is one "
                          "slice of the doc; auto = whichever gives fewer parents (ties → contiguous)")
+    ap.add_argument("--no-respect-sections", action="store_true",
+                    help="allow a parent to mix sections from different parent headings (fewer parents)")
+    ap.add_argument("--no-heading-context", action="store_true",
+                    help="do not repeat the ancestor headings at the top of each chunk")
     ap.add_argument("-o", "--out", help="write JSON here")
     ap.add_argument("--tree", action="store_true", help="print the chunk tree")
     a = ap.parse_args()
@@ -667,6 +735,7 @@ def main() -> None:
     res = chunk_markdown(
         md, [int(x) for x in a.levels.split(",")], a.unit, _parse_fanout(a.fanout),
         a.target_children, a.target_parents, a.overlap, {"w_cut": a.w_cut, "w_fill": a.w_fill}, a.mode,
+        not a.no_respect_sections, not a.no_heading_context,
     )
     if a.tree:
         print_tree(res)
